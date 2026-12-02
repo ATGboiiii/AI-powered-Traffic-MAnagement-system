@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment files
+.env
+.env.local
+backend/.env
+frontend/.env
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Database & Local Artifacts
+*.db
+*.sqlite
+*.sqlite3
+
+# ML Artifacts & Large Datasets
+ml/models/*.joblib
+ml/models/*.pkl
+ml/models/*.pt
+ml/models/*.onnx
+ml/data/*.csv
+ml/data/*.mp4
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
