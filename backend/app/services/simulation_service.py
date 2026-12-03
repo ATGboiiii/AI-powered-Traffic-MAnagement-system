@@ -1,8 +1,9 @@
-"""Mock traffic simulation service for backend foundation and live WebSocket feeds.
+"""Traffic simulation orchestration service for TRAFFICMIND AI.
 
-Note: This service supplies deterministic mock simulation snapshots so the API,
-WebSocket stream, and dashboard can run before CV, ML, and safety-controller
-modules are implemented in subsequent phases.
+Coordinates the pure TrafficSimulationEngine (vehicle arrivals, queues, waiting
+times, departures, and demonstration presets) with the phase timing preview and
+live WebSocket broadcasting. The simulator never directly controls physical
+traffic light hardware.
 """
 
 import asyncio
@@ -13,20 +14,24 @@ from uuid import uuid4
 
 from app.core.config import Settings
 from app.core.logging import get_logger
+from app.intelligence.decision_engine import DecisionEngine
+from app.intelligence.road_metrics_engine import RoadMetricsEngine
 from app.schemas.traffic import (
     CongestionPrediction,
     DashboardSnapshot,
-    DecisionExplanation,
     EmergencyEvent,
     ManualEmergencyRequest,
     ManualEmergencyResponse,
+    MetricsHistoryResponse,
     RoadId,
     RoadMetrics,
     SignalPhase,
+    SimulationConfigResponse,
+    SimulationConfigUpdate,
     SimulationControlResponse,
-    VehicleCounts,
 )
 from app.services.health_service import build_system_health
+from app.services.traffic_simulator import TrafficSimulationEngine
 from app.services.websocket_manager import WebSocketManager
 
 logger = get_logger(__name__)
@@ -41,7 +46,7 @@ def _utc_now() -> str:
 
 
 class TrafficSimulationService:
-    """Maintains mock 4-road traffic state and drives periodic WebSocket updates."""
+    """Maintains simulated 4-road intersection state and broadcasts live snapshots."""
 
     def __init__(self, settings: Settings, ws_manager: WebSocketManager) -> None:
         self._settings = settings
@@ -50,6 +55,11 @@ class TrafficSimulationService:
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._tick = 0
+
+        self._engine = TrafficSimulationEngine(seed=settings.simulation_seed)
+        self._metrics_engine = RoadMetricsEngine(history_size=30)
+        self._decision_engine = DecisionEngine()
+        self._latest_enriched_roads: dict[RoadId, RoadMetrics] | None = None
 
         self._active_axis: Literal["NS_AXIS", "EW_AXIS"] = "NS_AXIS"
         self._phase_state: Literal["green", "yellow", "all_red"] = "green"
@@ -67,14 +77,6 @@ class TrafficSimulationService:
             reason="No active emergency.",
             announcement_text=None,
         )
-
-        # Deterministic baseline mock road metrics per approach
-        self._mock_cars: dict[RoadId, int] = {
-            RoadId.NORTH: 6,
-            RoadId.EAST: 4,
-            RoadId.SOUTH: 5,
-            RoadId.WEST: 3,
-        }
 
     @property
     def is_running(self) -> bool:
@@ -157,6 +159,65 @@ class TrafficSimulationService:
         """Return a consistent snapshot of the current simulated intersection."""
         async with self._lock:
             return self._build_snapshot_locked()
+
+    async def get_config(self) -> SimulationConfigResponse:
+        """Return current simulation preset, arrival rates, seed, and presets."""
+        async with self._lock:
+            snapshot = self._build_snapshot_locked()
+            return SimulationConfigResponse(
+                status="ok",
+                active_preset=self._engine.active_preset,
+                arrival_rates=self._engine.arrival_rates,
+                seed=self._engine.seed,
+                is_simulated=True,
+                presets=self._engine.list_presets(),
+                snapshot=snapshot,
+            )
+
+    async def get_metrics_history(self) -> MetricsHistoryResponse:
+        """Return per-road rolling metric history from RoadMetricsEngine."""
+        async with self._lock:
+            return self._metrics_engine.get_history()
+
+    async def update_config(
+        self, update: SimulationConfigUpdate
+    ) -> SimulationConfigResponse:
+        """Apply a demonstration preset, arrival-rate update, or seed reset."""
+        async with self._lock:
+            if update.preset_id is not None:
+                self._engine.apply_preset(update.preset_id, seed=update.seed)
+                self._metrics_engine.reset_history()
+                self._latest_enriched_roads = None
+                logger.info(
+                    "Simulation preset applied: preset=%s seed=%d",
+                    update.preset_id.value,
+                    self._engine.seed,
+                )
+            elif update.seed is not None:
+                self._engine.apply_preset(self._engine.active_preset, seed=update.seed)
+                self._metrics_engine.reset_history()
+                self._latest_enriched_roads = None
+
+            if update.arrival_rates is not None:
+                self._engine.set_arrival_rates(update.arrival_rates)
+                logger.info(
+                    "Simulation arrival rates updated: %s",
+                    {k.value: v for k, v in update.arrival_rates.items()},
+                )
+
+            snapshot = self._build_snapshot_locked()
+            response = SimulationConfigResponse(
+                status="updated",
+                active_preset=self._engine.active_preset,
+                arrival_rates=self._engine.arrival_rates,
+                seed=self._engine.seed,
+                is_simulated=True,
+                presets=self._engine.list_presets(),
+                snapshot=snapshot,
+            )
+
+        await self._ws_manager.broadcast_snapshot(snapshot)
+        return response
 
     async def step_once(self) -> DashboardSnapshot:
         """Advance the simulation by one tick and broadcast the new snapshot."""
@@ -248,17 +309,24 @@ class TrafficSimulationService:
                 self._task = None
 
     def _advance_tick_locked(self) -> None:
-        """Advance mock traffic counts and signal phase safely by 1 second/tick."""
+        """Advance traffic queue physics and signal phase preview by 1 tick."""
         self._tick += 1
 
-        # Vary mock traffic deterministically across approaches
-        for idx, road in enumerate((RoadId.NORTH, RoadId.EAST, RoadId.SOUTH, RoadId.WEST)):
-            is_green = self._is_road_green_locked(road)
-            delta = -1 if is_green and self._mock_cars[road] > 1 else ((self._tick + idx) % 3 == 0)
-            updated = max(0, min(18, self._mock_cars[road] + int(delta)))
-            self._mock_cars[road] = updated
+        # 1. Step pure vehicle simulation observing current lamp colors
+        _, road_states = self._build_road_states_locked()
+        emergency_road = self._emergency.road_id if self._emergency.active else None
+        raw_roads = self._engine.step(
+            road_states,
+            dt_seconds=1.0,
+            emergency_road=emergency_road,
+        )
+        # 2. Run RoadMetricsEngine (normalizes Q, W, D, classifies density, appends rolling history)
+        self._latest_enriched_roads = self._metrics_engine.process_metrics_map(
+            raw_roads,
+            record_history=True,
+        )
 
-        # Advance signal phase state machine: green -> yellow -> all_red -> next green
+        # 2. Advance signal phase preview: green -> yellow -> all_red -> next green
         if self._phase_remaining > 1:
             self._phase_remaining -= 1
             return
@@ -272,7 +340,6 @@ class TrafficSimulationService:
             self._phase_duration = DEFAULT_ALL_RED_SECONDS
             self._phase_remaining = DEFAULT_ALL_RED_SECONDS
         else:
-            # Transition from all_red to next green axis (prioritizing emergency axis if active)
             if self._emergency.active and self._emergency.road_id is not None:
                 self._active_axis = (
                     "NS_AXIS"
@@ -280,19 +347,14 @@ class TrafficSimulationService:
                     else "EW_AXIS"
                 )
             else:
-                self._active_axis = "EW_AXIS" if self._active_axis == "NS_AXIS" else "NS_AXIS"
+                self._active_axis = (
+                    "EW_AXIS" if self._active_axis == "NS_AXIS" else "NS_AXIS"
+                )
 
             self._phase_state = "green"
             self._phase_duration = DEFAULT_GREEN_SECONDS
             self._phase_remaining = DEFAULT_GREEN_SECONDS
             self._cycle_number += 1
-
-    def _is_road_green_locked(self, road_id: RoadId) -> bool:
-        if self._phase_state != "green":
-            return False
-        if self._active_axis == "NS_AXIS":
-            return road_id in (RoadId.NORTH, RoadId.SOUTH)
-        return road_id in (RoadId.EAST, RoadId.WEST)
 
     def _build_road_states_locked(
         self,
@@ -325,41 +387,37 @@ class TrafficSimulationService:
     def _build_snapshot_locked(self) -> DashboardSnapshot:
         now = _utc_now()
         active_green_roads, road_states = self._build_road_states_locked()
+        emergency_road = self._emergency.road_id if self._emergency.active else None
 
-        roads: dict[RoadId, RoadMetrics] = {}
+        raw_roads = self._engine.snapshot_metrics(emergency_road=emergency_road)
+        if self._latest_enriched_roads is None:
+            roads = self._metrics_engine.process_metrics_map(
+                raw_roads,
+                record_history=True,
+            )
+            self._latest_enriched_roads = roads
+        else:
+            # Refresh without duplicating rolling history on read-only snapshot calls
+            roads = self._metrics_engine.process_metrics_map(
+                raw_roads,
+                record_history=False,
+            )
         predictions: dict[RoadId, CongestionPrediction] = {}
 
-        for idx, road in enumerate((RoadId.NORTH, RoadId.EAST, RoadId.SOUTH, RoadId.WEST)):
-            cars = self._mock_cars[road]
-            motorcycles = (cars + idx) % 4
-            buses = 1 if (cars >= 7 and idx % 2 == 0) else 0
-            trucks = 1 if (cars >= 9 and idx % 2 == 1) else 0
-            ambulances = (
-                1
-                if (self._emergency.active and self._emergency.road_id == road)
-                else 0
-            )
-            counts = VehicleCounts(
-                cars=cars,
-                motorcycles=motorcycles,
-                buses=buses,
-                trucks=trucks,
-                ambulances=ambulances,
+        for road in (RoadId.NORTH, RoadId.EAST, RoadId.SOUTH, RoadId.WEST):
+            metrics = roads[road]
+            arrival_pressure = min(0.35, metrics.normalized.demand_score_d * 0.45)
+            red_penalty = 0.12 if road_states[road] == "red" else 0.0
+            score = round(
+                min(
+                    1.0,
+                    metrics.normalized.composite_density * 0.72
+                    + arrival_pressure
+                    + red_penalty,
+                ),
+                2,
             )
 
-            queue_len = max(0, counts.total - (2 if road_states[road] == "green" else 0))
-            density = round(min(1.0, counts.total / 20.0), 2)
-            roads[road] = RoadMetrics(
-                road_id=road,
-                vehicle_counts=counts,
-                queue_length=queue_len,
-                estimated_queue_meters=round(queue_len * 4.5, 1),
-                avg_wait_seconds=round(0.0 if road_states[road] == "green" else queue_len * 3.2, 1),
-                density_score=density,
-                emergency_detected=ambulances > 0,
-            )
-
-            score = round(min(1.0, density * 0.85 + (0.12 if road_states[road] == "red" else 0.0)), 2)
             level: Literal["low", "moderate", "high", "severe"]
             if score < 0.3:
                 level = "low"
@@ -375,7 +433,7 @@ class TrafficSimulationService:
                 horizon_seconds=45,
                 predicted_level=level,
                 congestion_score=score,
-                confidence=0.72,
+                confidence=0.76,
                 source="simulation_heuristic",
             )
 
@@ -390,43 +448,22 @@ class TrafficSimulationService:
             cycle_number=self._cycle_number,
         )
 
-        selected_roads = (
-            [RoadId.NORTH, RoadId.SOUTH]
-            if self._active_axis == "NS_AXIS"
-            else [RoadId.EAST, RoadId.WEST]
+        # Feed normalized Q/W/D metrics + predictions to DecisionEngine
+        explanation = self._decision_engine.evaluate(
+            roads=roads,
+            predictions=predictions,
+            signal_phase=signal_phase,
+            emergency=self._emergency,
         )
-        if self._emergency.active and self._emergency.road_id is not None:
-            summary = (
-                f"Emergency priority active for {self._emergency.road_id.value} approach; "
-                f"following safe {self._phase_state} transition."
-            )
-            reasons = [
-                f"Emergency event source: {self._emergency.source}.",
-                f"Reason: {self._emergency.reason}",
-                "Mandatory yellow and all-red clearance transitions preserved.",
-            ]
-        else:
-            summary = (
-                f"Mock simulation serving {self._active_axis} ({self._phase_state}, "
-                f"{self._phase_remaining}s remaining)."
-            )
-            reasons = [
-                f"North/South combined total vehicles: "
-                f"{roads[RoadId.NORTH].vehicle_counts.total + roads[RoadId.SOUTH].vehicle_counts.total}.",
-                f"East/West combined total vehicles: "
-                f"{roads[RoadId.EAST].vehicle_counts.total + roads[RoadId.WEST].vehicle_counts.total}.",
-                "Mock simulation cycle active prior to Phase 2 adaptive & ML integration.",
-            ]
 
-        explanation = DecisionExplanation(
-            decision_id=str(uuid4()),
-            timestamp_utc=now,
-            selected_roads=selected_roads if self._phase_state == "green" else [],
-            allocated_green_seconds=DEFAULT_GREEN_SECONDS,
-            fairness_applied=False,
-            emergency_override=self._emergency.active,
-            summary=summary,
-            reasons=reasons,
+        total_served = sum(m.total_served for m in roads.values())
+        avg_wait = round(
+            sum(m.avg_wait_seconds for m in roads.values()) / 4.0,
+            1,
+        )
+        max_wait = round(
+            max(m.max_wait_seconds for m in roads.values()),
+            1,
         )
 
         health = build_system_health(
@@ -439,6 +476,12 @@ class TrafficSimulationService:
             timestamp_utc=now,
             tick=self._tick,
             simulation_running=self._running,
+            is_simulated=True,
+            data_source="simulation",
+            active_preset=self._engine.active_preset,
+            total_vehicles_served=total_served,
+            intersection_avg_wait_seconds=avg_wait,
+            intersection_max_wait_seconds=max_wait,
             roads=roads,
             signal_phase=signal_phase,
             predictions=predictions,

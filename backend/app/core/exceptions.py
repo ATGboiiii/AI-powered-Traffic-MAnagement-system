@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -54,7 +55,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         logger.warning("Validation error on %s %s: %s", request.method, request.url.path, exc.errors())
         payload = ErrorResponse(
             error="validation_error",
-            detail=exc.errors(),  # type: ignore[arg-type]
+            detail=jsonable_encoder(exc.errors()),
             timestamp_utc=_utc_now(),
         )
         return JSONResponse(

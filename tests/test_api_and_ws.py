@@ -61,6 +61,40 @@ def test_rest_state_simulation_lifecycle_and_manual_emergency() -> None:
         assert bad_resp.status_code == 422
         assert bad_resp.json()["error"] == "validation_error"
 
+        # Simulation config & presets endpoints
+        cfg_resp = client.get("/api/simulation/config")
+        assert cfg_resp.status_code == 200
+        cfg_data = cfg_resp.json()
+        assert cfg_data["is_simulated"] is True
+        assert len(cfg_data["presets"]) == 7
+        assert cfg_data["active_preset"] == "balanced"
+
+        # Switch preset to heavy_north and customize east rate
+        upd_resp = client.post(
+            "/api/simulation/config",
+            json={
+                "preset_id": "heavy_north",
+                "arrival_rates": {"east": 0.65},
+                "seed": 101,
+            },
+        )
+        assert upd_resp.status_code == 200
+        upd_data = upd_resp.json()
+        assert upd_data["status"] == "updated"
+        assert upd_data["active_preset"] == "heavy_north"
+        assert upd_data["arrival_rates"]["east"] == 0.65
+        assert upd_data["seed"] == 101
+        assert upd_data["snapshot"]["is_simulated"] is True
+        assert upd_data["snapshot"]["active_preset"] == "heavy_north"
+
+        # Out-of-bounds arrival rate returns 422
+        bad_cfg = client.post(
+            "/api/simulation/config",
+            json={"arrival_rates": {"north": 9.9}},
+        )
+        assert bad_cfg.status_code == 422
+        assert bad_cfg.json()["error"] == "validation_error"
+
 
 def test_websocket_live_broadcasts_dashboard_snapshot() -> None:
     """WebSocket /ws/live sends an initial snapshot and broadcasts updates."""

@@ -1,13 +1,6 @@
-export interface BackendHealth {
-  status: "ok" | "degraded";
-  service: string;
-  version: string;
-  environment: string;
-  mode: "simulation" | "camera" | "hybrid";
-  simulation_available: boolean;
-  safety_notice: string;
-  timestamp_utc: string;
-}
+import type { SystemHealth } from "./traffic";
+
+export type BackendHealth = SystemHealth;
 
 export interface HealthCheckResult {
   online: boolean;

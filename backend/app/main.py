@@ -11,6 +11,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.services.simulation_service import TrafficSimulationService
+from app.services.vision_service import VisionService
 from app.services.websocket_manager import WebSocketManager
 
 logger = get_logger(__name__)
@@ -25,10 +26,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ws_manager = WebSocketManager()
         simulation_service = TrafficSimulationService(resolved_settings, ws_manager)
+        vision_service = VisionService(resolved_settings)
 
         app.state.settings = resolved_settings
         app.state.ws_manager = ws_manager
         app.state.simulation_service = simulation_service
+        app.state.vision_service = vision_service
 
         if resolved_settings.auto_start_simulation:
             await simulation_service.start()
@@ -41,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await vision_service.shutdown()
             await simulation_service.shutdown()
             logger.info("TRAFFICMIND AI backend shutdown complete.")
 

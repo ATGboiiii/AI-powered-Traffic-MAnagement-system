@@ -147,6 +147,28 @@ Stops the background simulation tick loop cleanly.
 
 ---
 
+### `GET /api/simulation/config`
+Returns the active simulation preset, per-road arrival rates (`vehicles/second`), RNG seed, `is_simulated: true`, all 7 built-in demonstration presets (`balanced`, `heavy_north`, `heavy_east`, `heavy_south`, `heavy_west`, `sudden_congestion`, `low_traffic`), and the current `DashboardSnapshot`.
+
+---
+
+### `POST /api/simulation/config`
+Applies a demonstration preset, updates per-road arrival rates (`0.0–3.0 veh/s`), or resets the reproducible RNG seed, and broadcasts the updated snapshot to `/ws/live`.
+
+**Sample Request Body (`SimulationConfigUpdate`):**
+```json
+{
+  "preset_id": "heavy_north",
+  "arrival_rates": {
+    "north": 1.25,
+    "east": 0.4
+  },
+  "seed": 42
+}
+```
+
+---
+
 ### `POST /api/emergency/manual`
 Triggers or clears manual ambulance priority on one of `north`, `east`, `south`, or `west`.
 
@@ -194,7 +216,27 @@ Triggers or clears manual ambulance priority on one of `north`, `east`, `south`,
 
 ---
 
-## 3. WebSocket Endpoint: `WS /ws/live`
+### `GET /api/metrics/history`
+Returns the per-road rolling metric history (`window_size` and `history` keyed by `north`, `east`, `south`, `west` containing raw counts, normalized `Q`/`W`/`D`, `density_category`, and `quality_status`).
+
+---
+
+## 3. Computer Vision Endpoints (`/api/vision/*`)
+
+- `GET /api/vision/status` — Returns `VisionStatusResponse` (`running`, `status`, `model_loaded`, `preview_available`, `last_error`, `warnings`, `config`, `latest_result`).
+- `POST /api/vision/start` — Loads the detector once and starts the non-blocking background vision worker thread.
+- `POST /api/vision/stop` — Stops the background vision worker thread and closes capture handles.
+- `POST /api/vision/config` — Updates `source_type` (`simulation` | `webcam` | `video_file`), `detector_backend` (`mock` | `yolov8n`), `confidence_threshold`, `resize_width`, `resize_height`, `inference_interval_frames`, `camera_index`, or `video_path`.
+- `POST /api/vision/upload` — Accepts multipart video upload (`file`), saves under `data/uploads/`, and switches to `video_file` mode.
+- `GET /api/vision/preview` — Returns the latest annotated preview image (`image/jpeg` when OpenCV is active, `image/svg+xml` fallback otherwise) with calibrated road polygons, bounding boxes, track IDs, vehicle classes, and confidence scores.
+- `GET /api/vision/calibration` — Returns `IntersectionCalibration` (`frame_width`, `frame_height`, `assignment_rule`, `rolling_window_size`, `stale_feed_threshold_seconds`, and `regions` for `north`, `east`, `south`, `west`).
+- `PUT /api/vision/calibration` — Updates and persists polygon regions or estimation parameters (`CalibrationUpdateRequest`).
+- `POST /api/vision/calibration/reset?calibrated=true|false` — Resets to the default 4-way layout or marks all four roads uncalibrated.
+- `DELETE /api/vision/calibration/{road_id}` — Marks a single road region uncalibrated (`status: "unavailable"`, count fields `null`).
+
+---
+
+## 4. WebSocket Endpoint: `WS /ws/live`
 
 ### Connection Behavior
 1. On connect, the server immediately sends the current `DashboardSnapshot` JSON payload.
